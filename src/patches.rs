@@ -1,10 +1,10 @@
 //! The two engine edits, addressed for both supported builds.
 //!
-//! Both edits are plain in-place instruction writes: same length, no trampoline, no stolen bytes
-//! and no register that the surrounding code still needs.
-//! The build is selected by one 48-byte read of `Body_IsMountedOrPaired` (see [`Target`]), because
-//! a repacked executable reports `Unknown` and this function's only version difference is its slot
-//! vector offset.
+//! The mount fix is a function-entry detour on `Body_IsMountedOrPaired` (see `mount.rs`).
+//! The power fix is a plain in-place instruction write.
+//! The build is selected by one 48-byte read of `Body_IsMountedOrPaired`, because a repacked
+//! executable reports `Unknown` and this function's only version difference is its slot vector
+//! offset.
 //!
 //! Addresses below are image base `0x140000000`; the stored values are RVAs so they can go through
 //! `patchy::ProcessModule`.
@@ -19,14 +19,15 @@ pub(crate) const ENTRY_PROBE: [u8; 11] = [
     0x48, 0x83, 0x79, 0x58, 0x00, 0x0f, 0x85, 0x9c, 0x00, 0x00, 0x00,
 ];
 
+/// The first instruction of the function, which the entry detour replaces.
+pub(crate) const ENTRY_STOLEN: [u8; 5] = [0x48, 0x83, 0x79, 0x58, 0x00];
+
 /// One supported executable.
 pub(crate) struct Target {
     /// Name used in the log.
     pub name: &'static str,
-    /// `Body_IsMountedOrPaired` entry, RVA.
+    /// `Body_IsMountedOrPaired` entry, RVA (the detour site).
     pub entry: usize,
-    /// `MOV RAX, [RCX + 0xb8]` inside it, RVA.
-    pub mount: usize,
     /// `MOV byte ptr [RBX + power_flag], 0` inside `creature CalculateStats`, RVA.
     pub power: usize,
     /// The slot vector offset field at [`Target::entry`] + 41: `m_slots` begin.
@@ -40,7 +41,6 @@ pub(crate) const TARGETS: [Target; 2] = [
     Target {
         name: "Steam 1.163",
         entry: 0x2dd230,
-        mount: 0x2dd23b,
         power: 0x800086,
         slot_offset: [0x50, 0x03, 0x00, 0x00],
         power_vanilla: &POWER_VANILLA_1163,
@@ -49,25 +49,12 @@ pub(crate) const TARGETS: [Target; 2] = [
     Target {
         name: "Steam 1.151",
         entry: 0x2b1d80,
-        mount: 0x2b1d8b,
         power: 0x7b8f6,
         slot_offset: [0x40, 0x03, 0x00, 0x00],
         power_vanilla: &POWER_VANILLA_1151,
         power_patched: &POWER_PATCHED_1151,
     },
 ];
-
-/// `MOV RAX, qword ptr [RCX + 0xb8]` (7 bytes), the `Body_IsMountedOrPaired` instruction that
-/// starts the "is a sibling slot of the host occupied" scan.
-pub(crate) const MOUNT_VANILLA: [u8; 7] = [0x48, 0x8b, 0x81, 0xb8, 0x00, 0x00, 0x00];
-
-/// `JMP +0x94` (5 bytes) to the function's `XOR AL, AL; RET`, then NOPs.
-///
-/// The remaining body of the function (`TEST AL, 0x40` onward) is never reached when the slot's own
-/// occupant link is empty, so `Body_IsMountedOrPaired(slot)` becomes exactly "this slot is
-/// occupied". That is the test the editor and the ship builder mean to run; the removed scan also
-/// rejected a free slot merely because *another* slot of the same host was already holding a part.
-pub(crate) const MOUNT_PATCHED: [u8; 7] = [0xe9, 0x94, 0x00, 0x00, 0x00, 0x90, 0x90];
 
 /// 1.163 `CalculateStats`: `MOV byte ptr [RBX + 0x814], 0` for every part that is not a generator.
 /// 1.151 uses `+0x804`; the instruction is otherwise identical.
@@ -129,41 +116,22 @@ mod tests {
     const IMAGE_BASE: usize = 0x1_4000_0000;
 
     #[test]
-    fn the_two_builds_differ_only_in_the_slot_offset_and_address() {
+    fn the_two_builds_differ_in_the_entry_power_and_slot_offset() {
         assert_ne!(TARGETS[0].entry, TARGETS[1].entry);
-        assert_ne!(TARGETS[0].mount, TARGETS[1].mount);
         assert_ne!(TARGETS[0].power, TARGETS[1].power);
         assert_ne!(TARGETS[0].slot_offset, TARGETS[1].slot_offset);
     }
 
     #[test]
-    fn the_mount_patch_is_a_near_jump_to_the_return_zero_stub() {
-        // `JMP rel32` is `E9 rel32`; the jump is taken from the byte after the five-byte opcode.
-        assert_eq!(MOUNT_PATCHED[0], 0xe9);
-        let distance = i32::from_le_bytes([
-            MOUNT_PATCHED[1],
-            MOUNT_PATCHED[2],
-            MOUNT_PATCHED[3],
-            MOUNT_PATCHED[4],
-        ]);
-        assert_eq!(distance, 0x94);
-        // The site + 5 + 0x94 is the function's `XOR AL, AL; RET`.
-        assert_eq!(
-            TARGETS[0].mount + 5 + distance as usize,
-            0x2dd2d4,
-            "1.163 return-zero stub"
-        );
-        assert_eq!(
-            TARGETS[1].mount + 5 + distance as usize,
-            0x2b1e24,
-            "1.151 return-zero stub"
-        );
+    fn the_entry_stolen_bytes_are_the_prefix_of_the_probe() {
+        assert_eq!(ENTRY_STOLEN, ENTRY_PROBE[..ENTRY_STOLEN.len()]);
+        // The five bytes are the complete `CMP qword [RCX+0x58], 0` instruction.
+        assert_eq!(ENTRY_STOLEN, [0x48, 0x83, 0x79, 0x58, 0x00]);
     }
 
     #[test]
     fn every_patch_keeps_the_instruction_length_and_changes_a_byte() {
         for (vanilla, patched) in [
-            (&MOUNT_VANILLA[..], &MOUNT_PATCHED[..]),
             (&POWER_VANILLA_1163[..], &POWER_PATCHED_1163[..]),
             (&POWER_VANILLA_1151[..], &POWER_PATCHED_1151[..]),
         ] {
@@ -182,9 +150,6 @@ mod tests {
 
     #[test]
     fn the_probe_and_offset_match_the_recorded_function() {
-        // 1.163: `CMP [RCX+0x58],0` / `JNZ +0x9c` / `MOV RAX,[RCX+0xb8]` /
-        // `TEST AL,0x40` / `JZ +0x8a` / `MOV R8,[RCX+0x70]` / `TEST RAX,0x180` / `JZ ...` /
-        // `MOV RAX,[R8+0x350]` at +41.
         assert_eq!(ENTRY_PROBE[0], 0x48);
         assert_eq!(TARGETS[0].slot_offset, 0x350u32.to_le_bytes());
         assert_eq!(TARGETS[1].slot_offset, 0x340u32.to_le_bytes());
@@ -193,7 +158,7 @@ mod tests {
     #[test]
     fn every_site_and_probe_lies_inside_the_image() {
         for target in &TARGETS {
-            for rva in [target.entry, target.mount, target.power] {
+            for rva in [target.entry, target.power] {
                 assert!(IMAGE_BASE + rva < IMAGE_BASE + 0x0100_0000, "{rva:#x}");
             }
         }

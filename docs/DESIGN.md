@@ -1,7 +1,7 @@
 # hf_multi_joint — engine findings
 
 Two independent edits, one for mounting and one for power.
-Both are in-place instruction writes with no trampoline.
+The power edit is an in-place instruction write; the mount edit is a function-entry detour.
 Addresses are image base `0x140000000`; the mod stores RVAs.
 
 ## 1. The slot model
@@ -80,26 +80,43 @@ Once one `2003` slot is occupied, every other `2003` slot of that block reports 
 Rigid type `5` has no `0x40` bit, which is why rigid parts mount without this limit.
 
 The callers all pass a `Slot*`: `Body_TryAttachBodies`, `Body_TryPairWith`, `Body_LinkAdjacentParts`, `Editor_MergeBodiesAtCursor`, `Frame_FindSnapCandidates`, `Frame_CollectEdgeBodies`, `Frame_BuildLinkList`, `Hud_DrawSlotPinsForChildren` and `Body_CheckAllPartsWithinRange`.
-The per-slot answer is the one they want, so the whole scan after the first test is wrong for slots.
 
-### Edit
+The scans do answer a useful question, but they conflate two different ones.
+The rule that should remain is **cross-class exclusion**:
 
-At `0x1402dd23b` (1.163) / `0x1402b1d8b` (1.151):
+* a joint body inside a block blocks that block's rigid interior slots (`1097` / `1609` / `1105`), so no fuel inside an engine;
+* a rigid interior part blocks that block's joint slots (`2003` / `2019`).
+
+The rule that must go is **same-class exclusion**: one joint slot must not block another joint slot.
+Slots without `0x40` (type `5` edges, legs `274` / `282`) are never blocked by a sibling and continue to behave that way.
+
+### Entry detour
+
+The function is replaced by a function-entry detour: the five-byte `CMP qword [RCX+0x58], 0` at `0x1402dd230` (1.163) / `0x1402b1d80` (1.151) becomes a jump to a trampoline that calls a Rust callback and returns its bool in `AL`.
+A function entry has `RSP` 8 mod 16, so the trampoline does `SUB RSP,8` around the call and `ADD RSP,8` before `RET`.
+
+The callback reproduces the important part of the original:
 
 ```text
-48 8B 81 B8 00 00 00   MOV RAX, [RCX + 0xb8]
+if slot+0x58 != 0: return 1
+mask = slot+0xb8
+if mask & 0x40 == 0: return 0
+host = slot+0x70
+for each occupied sibling S in host.slots:
+    if mask & 0x180 != 0:
+        # joint slot: only a rigid interior part blocks it
+        if (S.mask & 0x40) && (S.mask & 0x180 == 0): return 1
+    else:
+        # rigid interior slot: a joint part blocks it
+        if S.mask & 0x180 != 0: return 1
+return 0
 ```
 
-becomes
+The host slot vector begins at Body `+0x350` (1.163) / `+0x340` (1.151); the callback is given that offset by the build detector.
+The other Slot fields are the same in both builds: occupant node `+0x58`, owner body `+0x70`, mask `+0xb8`.
 
-```text
-E9 94 00 00 00 90 90   JMP <XOR AL,AL; RET>, NOP, NOP
-```
-
-`0x1402dd2d4` (1.163) / `0x1402b1e24` (1.151) is the function's `XOR AL, AL; RET`.
-The five-byte jump plus two NOPs keeps the original seven-byte length and never splits an instruction.
-The `JNZ return_1` at entry is untouched, so an occupied slot still reports `1`.
-Only the "another slot on the host is occupied" scan is skipped.
+The `0x180` test on the rigid side also catches a leg slot (`282` has bit `0x100`), which is the vanilla behaviour for a hardpoint that already carries a leg.
+The joint side requires `0x40`, which a leg slot lacks, so a leg does not block a joint slot.
 
 ## 3. Power
 

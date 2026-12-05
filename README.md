@@ -67,8 +67,9 @@ m_position.y=0
 ## How it works
 
 The game has two checks that assume one joint per block.
-`Body_IsMountedOrPaired` reports a free slot as taken when any other joint slot of the same block is occupied, and the power pass only supplies parts it can reach through the slot graph.
-The mod corrects the first check to answer for the slot it was given and marks every attached part as connected to the power grid.
+`Body_IsMountedOrPaired` reports a free joint slot as taken when any other joint slot of the same block is occupied, and the power pass only supplies parts it can reach through the slot graph.
+The mod corrects the first check to judge each slot on its own while keeping the vanilla cross-class rules: a joint body still blocks that block's rigid interior slots (no fuel inside an engine), and a rigid interior part still blocks its joint slots.
+It also marks every attached part as connected to the power grid.
 Both edits are made at startup and are visible in the Modloader log.
 
 ## Notes

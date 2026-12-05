@@ -5,9 +5,11 @@
 //! the engine refuses them:
 //!
 //! * `Body_IsMountedOrPaired` is asked "is this slot free?".
-//!   It answers "no" as soon as **any** slot of the same host with flag `0x40` is occupied.
+//!   It reports "taken" as soon as **any** slot of the same kind on the same block is occupied.
 //!   The first gimballed part therefore consumes every further joint slot of that block.
-//!   The edit makes the function answer only for the slot it was given (`+0x58`).
+//!   The entry detour answers for the slot it was given and keeps only the cross-class rules: a
+//!   joint body still blocks the block's rigid interior slots, and a rigid interior part still
+//!   blocks its joint slots.
 //! * `CalculateStats` marks a part as power-grid-connected only when a slot walk reaches it.
 //!   A part the walk misses is left out of the demand list and never receives `+0x818` power.
 //!   The edit marks every attached part as connected, so a second joint body and a generator that
@@ -20,6 +22,7 @@ highfleet_mod_api::export_logger!();
 
 mod config;
 mod mem;
+mod mount;
 mod patches;
 
 use std::ffi::{c_char, CStr};
@@ -37,8 +40,43 @@ struct Edit {
     what: &'static str,
 }
 
-/// Writes one edit after proving the site still holds the vanilla instruction.
-fn apply(session: &mut PatchSession, module: ProcessModule, edit: &Edit) -> Result<(), String> {
+/// Installs the `Body_IsMountedOrPaired` entry detour.
+fn install_mount(
+    session: &mut PatchSession,
+    module: ProcessModule,
+    target: &patches::Target,
+) -> Result<(), String> {
+    let address = module
+        .resolve_rva(target.entry)
+        .map_err(|error| format!("{:#x}: {error}", target.entry))?;
+
+    if !mem::readable(address, patches::ENTRY_STOLEN.len()) {
+        return Err(format!("{address:#x}: not readable; mount fix skipped"));
+    }
+
+    // SAFETY: the range was just proved readable for exactly the stolen instruction.
+    let current = unsafe { mem::bytes(address, patches::ENTRY_STOLEN.len()) };
+    if current != patches::ENTRY_STOLEN {
+        return Err(format!(
+            "{address:#x}: bytes {current:02x?} differ from the recorded vanilla build; \
+             mount fix skipped"
+        ));
+    }
+
+    // SAFETY: the function entry holds the whole stolen `CMP`; the trampoline replaces it and
+    // returns the bool itself, so the stolen instruction is not replayed.
+    unsafe { session.detour_trampoline(address, patches::ENTRY_STOLEN.len(), mount::trampoline()) }
+        .map_err(|error| format!("{address:#x}: {error}"))?;
+
+    Ok(())
+}
+
+/// Writes the power edit after proving the site still holds the vanilla instruction.
+fn apply_power(
+    session: &mut PatchSession,
+    module: ProcessModule,
+    edit: &Edit,
+) -> Result<(), String> {
     let address = module
         .resolve_rva(edit.site)
         .map_err(|error| format!("{:#x}: {error}", edit.site))?;
@@ -97,7 +135,7 @@ unsafe extern "C" fn init() -> bool {
     }
     if config.verbose_logging {
         if !config.multiple_joint_slots {
-            log::info!("hf_multi_joint: multiple_joint_slots is off; the mount limit stays");
+            log::info!("hf_multi_joint: multiple_joint_slots is off; the vanilla mount rules stay");
         }
         if !config.power_ignores_slot_path {
             log::info!("hf_multi_joint: power_ignores_slot_path is off; the slot walk decides");
@@ -125,28 +163,37 @@ unsafe extern "C" fn init() -> bool {
         target.name
     );
 
-    let mut edits = Vec::new();
+    // The detour callback reads the host's slot vector at the build's own Body offset.
+    mount::configure(u32::from_le_bytes(target.slot_offset) as usize);
+
+    let mut session = PatchSession::new();
+    let mut done = 0usize;
+    let mut wanted = 0usize;
+
     if config.multiple_joint_slots {
-        edits.push(Edit {
-            site: target.mount,
-            vanilla: &patches::MOUNT_VANILLA,
-            patched: &patches::MOUNT_PATCHED,
-            what: "every free joint slot of a block can hold its own gimballed part",
-        });
+        wanted += 1;
+        match install_mount(&mut session, module, target) {
+            Ok(()) => {
+                done += 1;
+                log::info!(
+                    "hf_multi_joint: {:#x} — each joint slot is judged on its own; rigid interior \
+                     slots still exclude joint bodies and vice versa",
+                    target.entry
+                );
+            }
+            Err(error) => log::error!("hf_multi_joint: {error}"),
+        }
     }
+
     if config.power_ignores_slot_path {
-        edits.push(Edit {
+        wanted += 1;
+        let edit = Edit {
             site: target.power,
             vanilla: target.power_vanilla,
             patched: target.power_patched,
             what: "every attached part counts as connected to the power grid",
-        });
-    }
-
-    let mut session = PatchSession::new();
-    let mut done = 0usize;
-    for edit in &edits {
-        match apply(&mut session, module, edit) {
+        };
+        match apply_power(&mut session, module, &edit) {
             Ok(()) => {
                 done += 1;
                 log::info!("hf_multi_joint: {:#x} — {}", edit.site, edit.what);
@@ -166,8 +213,7 @@ unsafe extern "C" fn init() -> bool {
     }
     patches::mark_installed();
     log::info!(
-        "hf_multi_joint: {done}/{} edit(s) installed on {}",
-        edits.len(),
+        "hf_multi_joint: {done}/{wanted} edit(s) installed on {}",
         target.name
     );
     true

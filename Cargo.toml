@@ -1,6 +1,6 @@
 [package]
 name = "hf-multi-joint"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "HighFleet (Steam 1.163 and 1.151): allow several gimballed parts (joint bodies) to mount on one hull block, and let every attached part draw power."
 license = "MIT"

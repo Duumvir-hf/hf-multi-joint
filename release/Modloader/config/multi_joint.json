@@ -1,0 +1,5 @@
+{
+  "multiple_joint_slots": true,
+  "power_ignores_slot_path": true,
+  "verbose_logging": false
+}

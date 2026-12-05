@@ -1,0 +1,21 @@
+[package]
+name = "hf-multi-joint"
+version = "1.0.0"
+edition = "2021"
+description = "HighFleet (Steam 1.163 and 1.151): allow several gimballed parts (joint bodies) to mount on one hull block, and let every attached part draw power."
+license = "MIT"
+repository = "https://github.com/Duumvir-hf/hf-multi-joint"
+
+[lib]
+name = "hf_multi_joint"
+crate-type = ["cdylib"]
+
+[dependencies]
+highfleet-mod-api = { git = "https://github.com/logdot/Highfleet-Modloader.git", tag = "v4.0.0" }
+log = "0.4.28"
+patchy = { package = "patchy-rs", git = "https://github.com/logdot/patchy-rs.git", tag = "v0.1.0" }
+serde = { version = "1.0.221", features = ["derive"] }
+serde_json = "1.0.144"
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Memory",
+] }
